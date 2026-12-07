@@ -84,22 +84,48 @@ export function createRecordings(ctx) {
   const { eufy } = ctx;
   const mux = ctx.muxClip ?? muxMp4;
   const log = (...a) => ctx.eventLog?.(...a);
-  /** `${sn}/${name}` -> the storage path the station's row named; `sn` -> that camera's recording folder. */
-  const storagePaths = new Map();
-  const cameraDirs = new Map();
-  /** Stations whose list has been read here at least once since start. */
-  const listedStations = new Set();
+  /**
+   * Per station, from its latest list: `paths` maps `${sn}/${name}` of every listed recording to its drive
+   * path, or null on internal storage; `dirs` maps a camera to the drive folder its newest row named, or
+   * null when that row was on internal storage. A camera with no row in the latest list keeps its folder.
+   */
+  const stationPaths = new Map();
+  /** Per station, the last list read started here: `{ at, pending }`. */
+  const listReads = new Map();
+  const RELIST_MS = 5 * 60_000;
 
   /**
-   * Where the station keeps recording `name` of camera `sn`: the path its row named, or, for a recording no
-   * row seen here named (an older day), the same camera folder with the stamp's month and name. Undefined
-   * when no row of the camera named a HomeBase 3 path; the SDK then asks internal storage.
+   * Where the station keeps recording `name` of camera `sn`, as `{ storagePath, guessed }`. A listed
+   * recording takes the path its row named (none on internal storage). One no row in the latest list
+   * named (an older day) is guessed in the camera's drive folder. Neither: `{}`, and the SDK asks
+   * internal storage.
    */
   function storagePathOf(sn, name) {
-    const known = storagePaths.get(`${sn}/${name}`);
-    if (known) return known;
-    const dir = cameraDirs.get(sn);
-    return dir ? `${dir}/${name.slice(0, 6)}/${name}/${name}.zxvideo` : undefined;
+    for (const { paths } of stationPaths.values()) {
+      if (paths.has(`${sn}/${name}`)) return { storagePath: paths.get(`${sn}/${name}`) ?? undefined, guessed: false };
+    }
+    for (const { dirs } of stationPaths.values()) {
+      const dir = dirs.get(sn);
+      if (dir) return { storagePath: `${dir}/${name.slice(0, 6)}/${name}/${name}.zxvideo`, guessed: true };
+    }
+    return {};
+  }
+
+  /** Whether any list read here placed camera `sn`, on a drive or on internal storage. */
+  const placed = (sn) => [...stationPaths.values()].some(({ dirs }) => dirs.has(sn));
+
+  /**
+   * Read a HomeBase 3's list for a download no list placed yet: once at a time per station, and not again
+   * within RELIST_MS of the last try, whether it failed or found nothing.
+   */
+  async function relist(stationSn) {
+    if (!String(stationSn).startsWith("T8030")) return;
+    const last = listReads.get(stationSn);
+    if (last?.pending) return last.pending;
+    if (last && Date.now() - last.at < RELIST_MS) return;
+    const pending = stationRecordings(stationSn).finally(() => listReads.set(stationSn, { at: Date.now() }));
+    listReads.set(stationSn, { at: Date.now(), pending });
+    return pending;
   }
 
   /** The camera's SDK handle when it offers stored recordings: `{ cam, device }`, or `{ status, error }`. */
@@ -128,20 +154,24 @@ export function createRecordings(ctx) {
   async function stationRecordings(stationSn) {
     const read = () => eufy.readStationTable(stationSn, "history_record_info");
     const rows = await (ctx.withDbLock ? ctx.withDbLock(read) : read());
-    listedStations.add(stationSn);
     const byCamera = new Map();
+    const paths = new Map();
+    const dirs = new Map(stationPaths.get(stationSn)?.dirs);
+    const newest = new Map();
     for (const row of rows) {
       const rec = recordingOf(row);
       if (!rec) continue;
-      if (rec.storagePath) {
-        storagePaths.set(`${rec.deviceSn}/${rec.name}`, rec.storagePath);
-        cameraDirs.set(rec.deviceSn, cameraDirOf(rec.storagePath));
+      paths.set(`${rec.deviceSn}/${rec.name}`, rec.storagePath ?? null);
+      if (!(newest.get(rec.deviceSn) >= rec.name)) {
+        newest.set(rec.deviceSn, rec.name);
+        dirs.set(rec.deviceSn, rec.storagePath ? cameraDirOf(rec.storagePath) : null);
       }
       const list = byCamera.get(rec.deviceSn) ?? [];
       if (!list.some((r) => r.name === rec.name)) list.push(rec);
       byCamera.set(rec.deviceSn, list);
     }
     for (const list of byCamera.values()) list.sort((a, b) => b.name.localeCompare(a.name));
+    stationPaths.set(stationSn, { paths, dirs });
     return byCamera;
   }
 
@@ -165,22 +195,17 @@ export function createRecordings(ctx) {
     if (!STAMP.test(name)) return { status: 400, error: "a recording name is its yyyyMMddHHmmss stamp" };
     const found = await cameraOf(sn);
     if (!found.cam) return found;
-    // A download asked for before any list was read here: read the station once, so a drive path is known.
-    if (!storagePaths.has(`${sn}/${name}`) && !cameraDirs.has(sn)) {
+    // A download for a camera no list placed yet: read its station's list, so a drive path is known.
+    if (!placed(sn)) {
       try {
         const stationSn = await stationOf(sn, found.device);
-        if (stationSn && !listedStations.has(stationSn)) await stationRecordings(stationSn);
+        if (stationSn) await relist(stationSn);
       } catch (e) {
         log(`/recording ${sn} ${name}: reading the station's list failed: ${e?.message ?? e}`);
       }
     }
-    const storagePath = storagePathOf(sn, name);
     try {
-      const clip = await found.cam.downloadRecording({
-        recording: name,
-        cipherId,
-        ...(storagePath ? { storagePath } : {}),
-      });
+      const clip = await downloadAt(found.cam, sn, name, cipherId);
       const file = path.join(ctx.eventImageDir, `recording-${sn}-${name}-${randomUUID()}.mp4`); // one per request
       const mp4 = await muxToBuffer(clip, file);
       log(
@@ -197,6 +222,22 @@ export function createRecordings(ctx) {
     }
   }
 
+  /**
+   * Download recording `name` of camera `sn` from where its station keeps it. A guessed drive path the
+   * station holds nothing at is asked once more on internal storage, as before drives were known here.
+   */
+  async function downloadAt(cam, sn, name, cipherId) {
+    const { storagePath, guessed } = storagePathOf(sn, name);
+    if (!storagePath) return cam.downloadRecording({ recording: name, cipherId });
+    try {
+      return await cam.downloadRecording({ recording: name, cipherId, storagePath });
+    } catch (e) {
+      if (!guessed || e?.reason !== "no-data") throw e;
+      log(`/recording ${sn} ${name}: nothing at ${storagePath}, asking internal storage`);
+      return cam.downloadRecording({ recording: name, cipherId });
+    }
+  }
+
   /** Mux `clip` through `file` and answer the mp4's bytes, leaving nothing behind. */
   async function muxToBuffer(clip, file) {
     try {
@@ -207,5 +248,5 @@ export function createRecordings(ctx) {
     }
   }
 
-  return { listRecordings, recordingMp4, stationRecordings, cameraOf, stationOf, storagePathOf };
+  return { listRecordings, recordingMp4, stationRecordings, cameraOf, stationOf, downloadAt };
 }

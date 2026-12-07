@@ -25,7 +25,15 @@ export const row = (sn, stamp, extra = {}) => ({
 });
 
 /** `modules` are further factories merged into ctx, as server.mjs does. */
-export function setup({ rows = [], env = {}, download, streaming = [], modules = [], muxClip } = {}) {
+export function setup({
+  rows = [],
+  env = {},
+  download,
+  streaming = [],
+  modules = [],
+  muxClip,
+  stationSn = "STATION1",
+} = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "recordings-"));
   const calls = { download: [], table: 0, locked: 0 };
   const cams = new Map(
@@ -39,7 +47,7 @@ export function setup({ rows = [], env = {}, download, streaming = [], modules =
       },
     ]),
   );
-  const devices = [{ sn: "CAM1", stationSn: "STATION1" }, { sn: "CAM2", stationSn: "STATION1" }, { sn: "STATION1" }];
+  const devices = [{ sn: "CAM1", stationSn }, { sn: "CAM2", stationSn }, { sn: stationSn }];
   const config = loadConfig({ EUFY_EMAIL: "x@y.z", EUFY_PASSWORD: "pw", ...env });
   const state = createState();
   state.flags.ready = true;
@@ -54,8 +62,8 @@ export function setup({ rows = [], env = {}, download, streaming = [], modules =
     eufy: {
       getDevices: async () => devices,
       getDevice: async (sn) => ({ ...devices.find((d) => d.sn === sn), camera: () => cams.get(sn) }),
-      readStationTable: async (stationSn, table) => {
-        assert.deepEqual([stationSn, table], ["STATION1", "history_record_info"]);
+      readStationTable: async (station, table) => {
+        assert.deepEqual([station, table], [stationSn, "history_record_info"]);
         calls.table++;
         return typeof rows === "function" ? rows() : rows;
       },

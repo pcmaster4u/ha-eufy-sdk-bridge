@@ -24,10 +24,13 @@ const HB3_STORAGE_PATH = /^\/zx\/(?:emmcdata|hdd_data\d{1,2})\/Camera\d{2}\/\d{6
  * A HomeBase 3 path on an installed drive. Only these are handed to the SDK: on internal storage the SDK builds
  * the same `/zx/emmcdata/...` path itself, so a station without a drive is asked exactly as before.
  */
-const onDrive = (storagePath) =>
+export const onDrive = (storagePath) =>
   typeof storagePath === "string" && HB3_STORAGE_PATH.test(storagePath) && !storagePath.startsWith("/zx/emmcdata/");
 
 /** The folder a HomeBase 3 keeps one camera's recordings in (`/zx/<volume>/CameraNN`), from one of its paths. */
+/** How long a station's snapshot serves downloads before its list is read again. */
+export const SNAPSHOT_MS = 5 * 60_000;
+
 const cameraDirOf = (storagePath) => storagePath.split("/").slice(0, 4).join("/");
 
 /** A `YYYY-MM-DD HH:MM:SS` station-local time and its `±HHMM` zone as a Date, else undefined. */
@@ -85,48 +88,24 @@ export function createRecordings(ctx) {
   const mux = ctx.muxClip ?? muxMp4;
   const log = (...a) => ctx.eventLog?.(...a);
   /**
-   * Per station, from its latest list: `paths` maps `${sn}/${name}` of every listed recording to its drive
-   * path, or null on internal storage; `dirs` maps a camera to the drive folder its newest row named, or
-   * null when that row was on internal storage. A camera with no row in the latest list keeps its folder.
+   * Per station, the snapshot its latest list left: `paths` maps `${sn}/${name}` of every listed recording to
+   * its drive path, or null on internal storage; `dirs` maps a camera to the drive folder its newest row
+   * named, or null when that row was on internal storage (a camera with no row in the list keeps its entry);
+   * `at` is when the list was read.
    */
-  const stationPaths = new Map();
-  /** Per station, the last list read started here: `{ at, pending }`. */
-  const listReads = new Map();
-  const RELIST_MS = 5 * 60_000;
-
+  const snapshots = new Map();
+  /** Per station, the list read in progress, shared by every caller. */
+  const reads = new Map();
+  /** Per station, when a download last started a list read of its own. */
+  const lookups = new Map();
   /**
-   * Where the station keeps recording `name` of camera `sn`, as `{ storagePath, guessed }`. A listed
-   * recording takes the path its row named (none on internal storage). One no row in the latest list
-   * named (an older day) is guessed in the camera's drive folder. Neither: `{}`, and the SDK asks
-   * internal storage.
+   * Per camera, the newest recording found on internal storage after its guessed drive path held nothing:
+   * a recording no newer than it is asked on internal storage first (it predates the drive).
    */
-  function storagePathOf(sn, name) {
-    for (const { paths } of stationPaths.values()) {
-      if (paths.has(`${sn}/${name}`)) return { storagePath: paths.get(`${sn}/${name}`) ?? undefined, guessed: false };
-    }
-    for (const { dirs } of stationPaths.values()) {
-      const dir = dirs.get(sn);
-      if (dir) return { storagePath: `${dir}/${name.slice(0, 6)}/${name}/${name}.zxvideo`, guessed: true };
-    }
-    return {};
-  }
+  const internalUpTo = new Map();
 
-  /** Whether any list read here placed camera `sn`, on a drive or on internal storage. */
-  const placed = (sn) => [...stationPaths.values()].some(({ dirs }) => dirs.has(sn));
-
-  /**
-   * Read a HomeBase 3's list for a download no list placed yet: once at a time per station, and not again
-   * within RELIST_MS of the last try, whether it failed or found nothing.
-   */
-  async function relist(stationSn) {
-    if (!String(stationSn).startsWith("T8030")) return;
-    const last = listReads.get(stationSn);
-    if (last?.pending) return last.pending;
-    if (last && Date.now() - last.at < RELIST_MS) return;
-    const pending = stationRecordings(stationSn).finally(() => listReads.set(stationSn, { at: Date.now() }));
-    listReads.set(stationSn, { at: Date.now(), pending });
-    return pending;
-  }
+  /** The station holds no recording at the path asked for: it answered so, the path was sent and refused. */
+  const heldNothing = (e) => e?.reason === "no-data" && /holds no recording/.test(e?.message ?? "");
 
   /** The camera's SDK handle when it offers stored recordings: `{ cam, device }`, or `{ status, error }`. */
   async function cameraOf(sn) {
@@ -150,13 +129,25 @@ export function createRecordings(ctx) {
     return listed?.stationSn ?? listed?.raw?.station_sn;
   }
 
-  /** Every recording a station lists today, by camera serial, newest first. */
-  async function stationRecordings(stationSn) {
+  /**
+   * Every recording a station lists today, by camera serial, newest first. Callers asking while a read of
+   * the same station is in progress share it. The lists are shared too: read them, do not change them.
+   */
+  function stationRecordings(stationSn) {
+    let pending = reads.get(stationSn);
+    if (!pending) {
+      pending = readStation(stationSn).finally(() => reads.delete(stationSn));
+      reads.set(stationSn, pending);
+    }
+    return pending;
+  }
+
+  async function readStation(stationSn) {
     const read = () => eufy.readStationTable(stationSn, "history_record_info");
     const rows = await (ctx.withDbLock ? ctx.withDbLock(read) : read());
     const byCamera = new Map();
     const paths = new Map();
-    const dirs = new Map(stationPaths.get(stationSn)?.dirs);
+    const dirs = new Map(snapshots.get(stationSn)?.dirs);
     const newest = new Map();
     for (const row of rows) {
       const rec = recordingOf(row);
@@ -171,8 +162,81 @@ export function createRecordings(ctx) {
       byCamera.set(rec.deviceSn, list);
     }
     for (const list of byCamera.values()) list.sort((a, b) => b.name.localeCompare(a.name));
-    stationPaths.set(stationSn, { paths, dirs });
+    snapshots.set(stationSn, { paths, dirs, at: Date.now() });
     return byCamera;
+  }
+
+  /**
+   * The snapshot a download on a HomeBase 3 goes by: the station's list is read again when the snapshot is
+   * older than SNAPSHOT_MS, so a drive put in or taken out and a camera moved to another channel are
+   * followed. After a read a download started, failed or not, none is started again within SNAPSHOT_MS.
+   * Another station is never read for a download, as before drives were known here.
+   */
+  async function snapshotFor(stationSn) {
+    const snap = snapshots.get(stationSn);
+    if (!String(stationSn).startsWith("T8030")) return snap;
+    const now = Date.now();
+    if (reads.has(stationSn)) {
+      await reads.get(stationSn).catch(() => {});
+      return snapshots.get(stationSn);
+    }
+    if (Math.max(snap?.at ?? -Infinity, lookups.get(stationSn) ?? -Infinity) > now - SNAPSHOT_MS) return snap;
+    lookups.set(stationSn, now);
+    try {
+      await stationRecordings(stationSn);
+    } catch (e) {
+      log(`reading ${stationSn}'s list for a download failed: ${e?.message ?? e}`);
+    }
+    return snapshots.get(stationSn);
+  }
+
+  /**
+   * Where `snap` places recording `name` of camera `sn`, as `{ storagePath, guessed }`. A listed recording
+   * takes the path its row named (none on internal storage); one no row in the list named (an older day) is
+   * guessed in the camera's drive folder. Neither: `{}`.
+   */
+  function placeIn(snap, sn, name) {
+    const key = `${sn}/${name}`;
+    if (snap?.paths.has(key)) return { storagePath: snap.paths.get(key) ?? undefined, guessed: false };
+    const dir = snap?.dirs.get(sn);
+    return dir ? { storagePath: `${dir}/${name.slice(0, 6)}/${name}/${name}.zxvideo`, guessed: true } : {};
+  }
+
+  /**
+   * Download recording `name` of camera `sn` from where its station's snapshot places it. A guess is tried
+   * on the drive and on internal storage, the likelier first; the other only when the station answered
+   * that it holds nothing at the first, so no frame of an unanswered transfer can reach the second. A guess
+   * the SDK refuses for the camera's channel (the camera moved) drops the camera's folder.
+   */
+  async function downloadAt(cam, snap, sn, name, cipherId) {
+    const { storagePath, guessed } = placeIn(snap, sn, name);
+    const internal = () => cam.downloadRecording({ recording: name, cipherId });
+    const atDrive = () => cam.downloadRecording({ recording: name, cipherId, storagePath });
+    if (!storagePath) return internal();
+    if (!guessed) return atDrive();
+    if (name <= (internalUpTo.get(sn) ?? "")) {
+      try {
+        return await internal();
+      } catch (e) {
+        if (!heldNothing(e)) throw e;
+        log(`/recording ${sn} ${name}: nothing on internal storage, asking ${storagePath}`);
+        return atDrive();
+      }
+    }
+    try {
+      return await atDrive();
+    } catch (e) {
+      if (e?.reason === "invalid-recording") {
+        snap.dirs.delete(sn);
+        log(`/recording ${sn} ${name}: ${e.message}; its drive folder is dropped until the next list`);
+        return internal();
+      }
+      if (!heldNothing(e)) throw e;
+      log(`/recording ${sn} ${name}: nothing at ${storagePath}, asking internal storage`);
+      const clip = await internal();
+      if (name > (internalUpTo.get(sn) ?? "")) internalUpTo.set(sn, name);
+      return clip;
+    }
   }
 
   /** `{ recordings }` for `sn`, or `{ status, error }`. */
@@ -195,17 +259,15 @@ export function createRecordings(ctx) {
     if (!STAMP.test(name)) return { status: 400, error: "a recording name is its yyyyMMddHHmmss stamp" };
     const found = await cameraOf(sn);
     if (!found.cam) return found;
-    // A download for a camera no list placed yet: read its station's list, so a drive path is known.
-    if (!placed(sn)) {
-      try {
-        const stationSn = await stationOf(sn, found.device);
-        if (stationSn) await relist(stationSn);
-      } catch (e) {
-        log(`/recording ${sn} ${name}: reading the station's list failed: ${e?.message ?? e}`);
-      }
+    let snap;
+    try {
+      const stationSn = await stationOf(sn, found.device);
+      if (stationSn) snap = await snapshotFor(stationSn);
+    } catch (e) {
+      log(`/recording ${sn} ${name}: finding its station failed: ${e?.message ?? e}`);
     }
     try {
-      const clip = await downloadAt(found.cam, sn, name, cipherId);
+      const clip = await downloadAt(found.cam, snap, sn, name, cipherId);
       const file = path.join(ctx.eventImageDir, `recording-${sn}-${name}-${randomUUID()}.mp4`); // one per request
       const mp4 = await muxToBuffer(clip, file);
       log(
@@ -222,22 +284,6 @@ export function createRecordings(ctx) {
     }
   }
 
-  /**
-   * Download recording `name` of camera `sn` from where its station keeps it. A guessed drive path the
-   * station holds nothing at is asked once more on internal storage, as before drives were known here.
-   */
-  async function downloadAt(cam, sn, name, cipherId) {
-    const { storagePath, guessed } = storagePathOf(sn, name);
-    if (!storagePath) return cam.downloadRecording({ recording: name, cipherId });
-    try {
-      return await cam.downloadRecording({ recording: name, cipherId, storagePath });
-    } catch (e) {
-      if (!guessed || e?.reason !== "no-data") throw e;
-      log(`/recording ${sn} ${name}: nothing at ${storagePath}, asking internal storage`);
-      return cam.downloadRecording({ recording: name, cipherId });
-    }
-  }
-
   /** Mux `clip` through `file` and answer the mp4's bytes, leaving nothing behind. */
   async function muxToBuffer(clip, file) {
     try {
@@ -248,5 +294,5 @@ export function createRecordings(ctx) {
     }
   }
 
-  return { listRecordings, recordingMp4, stationRecordings, cameraOf, stationOf, downloadAt };
+  return { listRecordings, recordingMp4, stationRecordings, cameraOf, stationOf };
 }

@@ -201,3 +201,195 @@ test("archive: saves a recording its row names on internal storage with no path,
     ],
   );
 });
+
+// ── The snapshot a download goes by: its lifetime, its station, and shared reads ──────────────────────
+const MIN = 60_000;
+const invalid = (m) => Object.assign(new Error(m), { reason: "invalid-recording" });
+const timedOut = () => Object.assign(new Error("the station sent nothing within 20000 ms"), { reason: "no-data" });
+const camRow = (sn, stamp, volume, camera) => row(sn, stamp, { storage_path: onVolume(volume, stamp, camera) });
+
+test("snapshot: a drive put in later is followed once the snapshot is 5 minutes old, without a list request", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-01-02T12:00:00Z") });
+  let rows = [row("CAM1", "20260102080000")];
+  const { handler, calls } = setup({ stationSn: HB3, rows: () => rows });
+  await get(handler, "/recording/CAM1/20260101120000.mp4");
+  rows = [row("CAM1", "20260102080000"), driveRow("CAM1", "20260102115000", "hdd_data0")];
+  t.mock.timers.tick(4 * MIN + 59_000);
+  await get(handler, "/recording/CAM1/20260101120000.mp4"); // inside the 5 minutes: the old snapshot
+  t.mock.timers.tick(2_000);
+  await get(handler, "/recording/CAM1/20260101120000.mp4");
+  assert.equal(calls.table, 2);
+  assert.deepEqual(
+    calls.download.map((c) => c.storagePath),
+    [undefined, undefined, onVolume("hdd_data0", "20260101120000")],
+  );
+});
+
+test("snapshot: a drive taken out is followed once the snapshot is 5 minutes old", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-01-02T12:00:00Z") });
+  let rows = [driveRow("CAM1", "20260102080000")];
+  const { handler, calls } = setup({ stationSn: HB3, rows: () => rows });
+  await get(handler, "/recording/CAM1/20260101120000.mp4");
+  rows = [driveRow("CAM1", "20260102080000"), row("CAM1", "20260102115000")];
+  t.mock.timers.tick(5 * MIN + 1);
+  await get(handler, "/recording/CAM1/20260101120000.mp4");
+  assert.deepEqual(
+    calls.download.map((c) => c.storagePath),
+    [onVolume("hdd_data1", "20260101120000"), undefined],
+  );
+});
+
+test("snapshot: a camera moved to another channel is guessed in its new folder after the next read", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-01-02T12:00:00Z") });
+  let rows = [camRow("CAM1", "20260102080000", "hdd_data0", "Camera02")];
+  const { handler, calls } = setup({ stationSn: HB3, rows: () => rows });
+  await get(handler, "/recording/CAM1/20260101120000.mp4");
+  rows = [camRow("CAM1", "20260102115000", "hdd_data0", "Camera05")];
+  t.mock.timers.tick(5 * MIN + 1);
+  await get(handler, "/recording/CAM1/20260101120000.mp4");
+  assert.deepEqual(
+    calls.download.map((c) => c.storagePath),
+    [onVolume("hdd_data0", "20260101120000", "Camera02"), onVolume("hdd_data0", "20260101120000", "Camera05")],
+  );
+});
+
+test("snapshot: a guess the SDK refuses for the camera's channel drops the folder and asks internal storage", async () => {
+  const { handler, calls } = setup({
+    stationSn: HB3,
+    rows: [camRow("CAM1", "20260102080000", "hdd_data0", "Camera02")],
+    download: (sn, opts) => {
+      if (opts.storagePath) throw invalid(`no recording named ${opts.recording} at ${opts.storagePath}`);
+      return { video: Buffer.from("x"), frames: 300 };
+    },
+  });
+  assert.equal((await get(handler, "/recording/CAM1/20260101120000.mp4")).code, 200);
+  await get(handler, "/recording/CAM1/20260101110000.mp4");
+  assert.deepEqual(
+    calls.download.map((c) => c.storagePath),
+    [onVolume("hdd_data0", "20260101120000", "Camera02"), undefined, undefined],
+  );
+});
+
+test("snapshot: a camera moved to another station goes by that station's list only", async () => {
+  const B = "T8030HB3TEST0002";
+  const rowsOf = {
+    [HB3]: [driveRow("CAM1", "20260102080000", "hdd_data1")],
+    [B]: [row("CAM1", "20260102090000")],
+  };
+  const { handler, calls, devices } = setup({ stationSn: HB3, rows: (station) => rowsOf[station] });
+  await get(handler, "/recording/CAM1/20260101120000.mp4");
+  devices.find((d) => d.sn === "CAM1").stationSn = B;
+  await get(handler, "/recording/CAM1/20260101120000.mp4");
+  assert.deepEqual(calls.tableOf, [HB3, B]);
+  assert.deepEqual(
+    calls.download.map((c) => c.storagePath),
+    [onVolume("hdd_data1", "20260101120000"), undefined],
+  );
+});
+
+test("snapshot: lists and downloads asked at once share one read of the station", async () => {
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const { handler, calls } = setup({
+    stationSn: HB3,
+    rows: async () => (await gate, [driveRow("CAM1", "20260102080000"), driveRow("CAM2", "20260102081000")]),
+  });
+  const asked = [
+    get(handler, "/recordings/CAM1"),
+    get(handler, "/recordings/CAM2"),
+    get(handler, "/recording/CAM1/20260102080000.mp4"),
+    get(handler, "/recording/CAM2/20260101120000.mp4"),
+  ];
+  await new Promise((r) => setImmediate(r));
+  release();
+  const out = await Promise.all(asked);
+  assert.deepEqual(
+    out.map((o) => o.code),
+    [200, 200, 200, 200],
+  );
+  assert.equal(calls.table, 1);
+  assert.equal(calls.download.find((c) => c.sn === "CAM2").storagePath, onVolume("hdd_data1", "20260101120000"));
+});
+
+test("fallback: a guess that timed out is not asked again elsewhere, so no late frame can join another transfer", async () => {
+  const { handler, calls } = setup({
+    stationSn: HB3,
+    rows: [driveRow("CAM1", "20260102080000")],
+    download: () => {
+      throw timedOut();
+    },
+  });
+  const out = await get(handler, "/recording/CAM1/20260101120000.mp4");
+  assert.equal(out.code, 404);
+  assert.equal(calls.download.length, 1);
+});
+
+test("fallback: after internal storage held an older recording, older ones are asked there first", async () => {
+  const { handler, calls } = setup({
+    stationSn: HB3,
+    rows: [driveRow("CAM1", "20260102080000")],
+    download: (sn, opts) => {
+      if (opts.storagePath) throw noData();
+      return { video: Buffer.from("x"), frames: 300 };
+    },
+  });
+  await get(handler, "/recording/CAM1/20251231120000.mp4"); // drive, then internal
+  await get(handler, "/recording/CAM1/20251230120000.mp4"); // internal at once
+  await get(handler, "/recording/CAM1/20260101120000.mp4"); // newer: drive first again
+  assert.deepEqual(
+    calls.download.map((c) => [c.recording, c.storagePath]),
+    [
+      ["20251231120000", onVolume("hdd_data1", "20251231120000")],
+      ["20251231120000", undefined],
+      ["20251230120000", undefined],
+      ["20260101120000", onVolume("hdd_data1", "20260101120000")],
+      ["20260101120000", undefined],
+    ],
+  );
+});
+
+test("archive: a queued recording takes the drive path the station names now, and keeps its attempts", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: new Date("2026-01-01T19:00:00Z") });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rec-"));
+  const queued = {
+    deviceSn: "CAM1",
+    name: "20260101120000",
+    cipherId: 0,
+    start: "2026-01-01T18:00:00.000Z",
+    end: "2026-01-01T18:00:59.000Z",
+  };
+  fs.writeFileSync(path.join(dir, ".queue.json"), JSON.stringify([{ rec: queued, attempts: 2 }]));
+  const { ctx, calls } = setup({
+    rows: [driveRow("CAM1", "20260101120000")],
+    env: { RECORDINGS_DIR: dir },
+    modules: [createRecordingArchive],
+    download: () => {
+      throw noData();
+    },
+  });
+  ctx.startRecordingArchive();
+  await ctx.recordingArchiveSweep();
+  clearInterval(ctx.state.timers.recordings);
+  assert.deepEqual(calls.download[0].storagePath, onVolume("hdd_data1", "20260101120000"));
+  assert.equal(calls.download.length, 1); // its third failure: given up
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, ".queue.json"), "utf8")), []);
+});
+
+test("archive: a queue file's path that is not a drive recording path is dropped", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: new Date("2026-01-02T07:00:00Z") });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rec-"));
+  const rec = {
+    deviceSn: "CAM1",
+    name: "20260101120000",
+    cipherId: 0,
+    start: "2026-01-01T18:00:00.000Z",
+    end: "2026-01-01T18:00:59.000Z",
+    storagePath: "/zx/hdd_data0/Camera02/202601/../../etc/20260101120000.zxvideo",
+  };
+  fs.writeFileSync(path.join(dir, ".queue.json"), JSON.stringify([{ rec, attempts: 0 }]));
+  const { ctx, calls } = setup({ rows: [], env: { RECORDINGS_DIR: dir }, modules: [createRecordingArchive] });
+  ctx.startRecordingArchive();
+  await ctx.recordingArchiveSweep();
+  clearInterval(ctx.state.timers.recordings);
+  assert.deepEqual(Object.keys(calls.download[0]).sort(), ["cipherId", "recording", "sn"]);
+});

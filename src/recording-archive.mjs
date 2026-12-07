@@ -136,7 +136,12 @@ export function createRecordingArchive(ctx) {
     await fs.promises.mkdir(path.dirname(file), { recursive: true });
     const found = await ctx.cameraOf(rec.deviceSn);
     if (!found.cam) throw new Error(found.error);
-    const clip = await found.cam.downloadRecording({ recording: rec.name, cipherId: rec.cipherId });
+    const storagePath = rec.storagePath ?? ctx.storagePathOf?.(rec.deviceSn, rec.name);
+    const clip = await found.cam.downloadRecording({
+      recording: rec.name,
+      cipherId: rec.cipherId,
+      ...(storagePath ? { storagePath } : {}),
+    });
     try {
       await (ctx.muxClip ?? muxMp4)(clip, part);
       await fs.promises.rename(part, file);

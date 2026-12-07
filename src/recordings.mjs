@@ -13,6 +13,23 @@ import { muxMp4 } from "./clip.mjs";
 
 const STAMP = /^\d{14}$/;
 
+/**
+ * A HomeBase 3 `storage_path`: `/zx/<volume>/CameraNN/<yyyyMM>/<name>/<name>.zxvideo`. The volume is
+ * `emmcdata` (internal storage) or `hdd_dataN` (an installed drive); the SDK checks the path again against
+ * the camera's channel and the recording name before it asks the station for it.
+ */
+const HB3_STORAGE_PATH = /^\/zx\/(?:emmcdata|hdd_data\d{1,2})\/Camera\d{2}\/\d{6}\/(\d{14})\/\1\.zxvideo$/;
+
+/**
+ * A HomeBase 3 path on an installed drive. Only these are handed to the SDK: on internal storage the SDK builds
+ * the same `/zx/emmcdata/...` path itself, so a station without a drive is asked exactly as before.
+ */
+const onDrive = (storagePath) =>
+  typeof storagePath === "string" && HB3_STORAGE_PATH.test(storagePath) && !storagePath.startsWith("/zx/emmcdata/");
+
+/** The folder a HomeBase 3 keeps one camera's recordings in (`/zx/<volume>/CameraNN`), from one of its paths. */
+const cameraDirOf = (storagePath) => storagePath.split("/").slice(0, 4).join("/");
+
 /** A `YYYY-MM-DD HH:MM:SS` station-local time and its `±HHMM` zone as a Date, else undefined. */
 export function stationTime(local, zone) {
   const m = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})$/.exec(local ?? "");
@@ -49,6 +66,7 @@ export function recordingOf(row) {
     end: stationTime(r.end_time, r.time_zone),
     frames: r.frame_num,
     trigger: r.trigger_type,
+    storagePath: onDrive(r.storage_path) ? r.storage_path : undefined,
   };
 }
 
@@ -66,6 +84,23 @@ export function createRecordings(ctx) {
   const { eufy } = ctx;
   const mux = ctx.muxClip ?? muxMp4;
   const log = (...a) => ctx.eventLog?.(...a);
+  /** `${sn}/${name}` -> the storage path the station's row named; `sn` -> that camera's recording folder. */
+  const storagePaths = new Map();
+  const cameraDirs = new Map();
+  /** Stations whose list has been read here at least once since start. */
+  const listedStations = new Set();
+
+  /**
+   * Where the station keeps recording `name` of camera `sn`: the path its row named, or, for a recording no
+   * row seen here named (an older day), the same camera folder with the stamp's month and name. Undefined
+   * when no row of the camera named a HomeBase 3 path; the SDK then asks internal storage.
+   */
+  function storagePathOf(sn, name) {
+    const known = storagePaths.get(`${sn}/${name}`);
+    if (known) return known;
+    const dir = cameraDirs.get(sn);
+    return dir ? `${dir}/${name.slice(0, 6)}/${name}/${name}.zxvideo` : undefined;
+  }
 
   /** The camera's SDK handle when it offers stored recordings: `{ cam, device }`, or `{ status, error }`. */
   async function cameraOf(sn) {
@@ -93,10 +128,15 @@ export function createRecordings(ctx) {
   async function stationRecordings(stationSn) {
     const read = () => eufy.readStationTable(stationSn, "history_record_info");
     const rows = await (ctx.withDbLock ? ctx.withDbLock(read) : read());
+    listedStations.add(stationSn);
     const byCamera = new Map();
     for (const row of rows) {
       const rec = recordingOf(row);
       if (!rec) continue;
+      if (rec.storagePath) {
+        storagePaths.set(`${rec.deviceSn}/${rec.name}`, rec.storagePath);
+        cameraDirs.set(rec.deviceSn, cameraDirOf(rec.storagePath));
+      }
       const list = byCamera.get(rec.deviceSn) ?? [];
       if (!list.some((r) => r.name === rec.name)) list.push(rec);
       byCamera.set(rec.deviceSn, list);
@@ -125,8 +165,22 @@ export function createRecordings(ctx) {
     if (!STAMP.test(name)) return { status: 400, error: "a recording name is its yyyyMMddHHmmss stamp" };
     const found = await cameraOf(sn);
     if (!found.cam) return found;
+    // A download asked for before any list was read here: read the station once, so a drive path is known.
+    if (!storagePaths.has(`${sn}/${name}`) && !cameraDirs.has(sn)) {
+      try {
+        const stationSn = await stationOf(sn, found.device);
+        if (stationSn && !listedStations.has(stationSn)) await stationRecordings(stationSn);
+      } catch (e) {
+        log(`/recording ${sn} ${name}: reading the station's list failed: ${e?.message ?? e}`);
+      }
+    }
+    const storagePath = storagePathOf(sn, name);
     try {
-      const clip = await found.cam.downloadRecording({ recording: name, cipherId });
+      const clip = await found.cam.downloadRecording({
+        recording: name,
+        cipherId,
+        ...(storagePath ? { storagePath } : {}),
+      });
       const file = path.join(ctx.eventImageDir, `recording-${sn}-${name}-${randomUUID()}.mp4`); // one per request
       const mp4 = await muxToBuffer(clip, file);
       log(
@@ -153,5 +207,5 @@ export function createRecordings(ctx) {
     }
   }
 
-  return { listRecordings, recordingMp4, stationRecordings, cameraOf, stationOf };
+  return { listRecordings, recordingMp4, stationRecordings, cameraOf, stationOf, storagePathOf };
 }

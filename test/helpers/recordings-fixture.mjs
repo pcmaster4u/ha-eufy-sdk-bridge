@@ -42,7 +42,7 @@ export function setup({
   now,
 } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "recordings-"));
-  const calls = { download: [], table: 0, tableOf: [], locked: 0, history: [], slept: [] };
+  const calls = { download: [], table: 0, tableOf: [], locked: 0, history: [], slept: [], log: [], debug: [] };
   const cams = new Map(
     ["CAM1", "CAM2"].map((sn) => [
       sn,
@@ -63,7 +63,8 @@ export function setup({
     ...config,
     state,
     eventImageDir: dir,
-    eventLog: () => {},
+    eventLog: (...a) => void calls.log.push(a.join(" ")),
+    dbg: (...a) => void calls.debug.push(a.join(" ")),
     authStatus: () => ({ status: "ok" }),
     withDbLock: (fn) => (calls.locked++, fn()),
     historySleep: async (ms) => void calls.slept.push(ms),

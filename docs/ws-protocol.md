@@ -594,19 +594,22 @@ the SDK's `reason` when the download fails. `?cipher=<id>` passes the `cipherId`
 HomeBase 2 needs and a HomeBase 3 ignores.
 
 `GET /recordings/<sn>?day=YYYY-MM-DD` lists that day's recordings in the same shape, plus `"day"` naming the
-day asked (a bridge without this parameter answers today's list without it). Days are the station's own, in
-the zone its rows name. Today is the table read above, filtered to the day. An earlier day, up to 31 days
-back, is asked of a HomeBase 3 only (501 otherwise) with a dated query of the same table. Which dated query a
-HomeBase 3 answers is not settled: the SDK's `queryRecordPage` form is refused with -6006 by stations with a
-drive (mega-yfue/eufy-sdk#710). The bridge tries the forms the vendor app's requests are known by, one
-request at a time with a pause between, and keeps for the station the first that answers recordings of the
-day asked. When every form is refused it answers 502 with the station's codes and sends that station no
-dated query for an hour; after a query goes unanswered, for 5 minutes, and the bridge's database lock is
-held 10 s longer so a late reply cannot land in the next read. A day is read page by page (50 rows a page,
-at most 40 pages), one day at a time per station, under the same lock as every other station table read; at
-most 4 days of a station wait, more are answered 503. A read day is kept 30 minutes, a failed one 5. A
-recording listed this way is downloaded from the path its row names, for 24 hours after the listing. 400 for
-a day that is not a date, is in the future or is too far back.
+day asked (a bridge without this parameter answers today's list without it), and `"complete": false` when the
+station's answer may have been cut short. Days are the station's own, in the zone its rows name. Today is the
+table read above, filtered to the day. An earlier day, up to 31 days back, is asked of a HomeBase 3 only (501
+otherwise), as the vendor app asks it: inner cmd 10011 for the day, newest first, 50 rows a page, each later
+page from the oldest `record_id` of the page before, until a page shorter than 50. A station that refuses
+10011 is asked with 10006 instead, which answers the day's newest rows in one page with no cursor (some
+firmware caps it at 100: such a day is `complete: false`). 10017, the SDK's `queryRecordPage`, is refused
+with -6006 by a HomeBase 3 and is not sent. The form that answers is kept for the station. When every form
+is refused the bridge answers 502 with the station's codes and sends that station no dated query for an
+hour; after a query goes unanswered, for 5 minutes, and the bridge's database lock is held 10 s longer so a
+late reply cannot land in the next read. One day of a station is read at a time, at most 4 wait (more: 503),
+every page under the same lock as every other station table read, 1 s apart, at most 60 pages. A read day
+is kept 30 minutes, a failed one 5. A recording listed this way is downloaded from the path its row names,
+for 24 hours after the listing. The event log has one line per day read (form, pages, rows, recordings per
+camera, why it stopped); with `BRIDGE_DEBUG` one line per page. 400 for a day that is not a date, is in the
+future or is too far back.
 
 With `RECORDINGS_DIR` set, the bridge saves every recording a HomeBase 3 lists to that folder as
 `<camera serial>/<YYYYMMDDTHHMMSSZ>.mp4`, named for its UTC start. It reads each station's list every

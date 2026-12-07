@@ -475,7 +475,13 @@ export function createHttpHandler(ctx) {
         res,
         out.recordings ? 200 : out.status,
         // with ?day= the answer names the day, so a caller can tell it from a bridge that ignores the parameter
-        out.recordings ? { recordings: out.recordings, ...(day !== undefined && { day }) } : { error: out.error },
+        out.recordings
+          ? {
+              recordings: out.recordings,
+              ...(day !== undefined && { day }),
+              ...(out.complete === false && { complete: false }), // the station's answer may be cut short
+            }
+          : { error: out.error },
       );
     }
     if (kind === "recording" && sn) {

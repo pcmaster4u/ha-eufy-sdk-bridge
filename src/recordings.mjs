@@ -3,7 +3,7 @@
 // `downloadRecording` fetches one by name over the station's P2P session without waking the camera, and
 // the bundled ffmpeg muxes it into an mp4 (see clip.mjs). Older recordings stay downloadable by name until
 // the station's storage rolls over (about two weeks on a HomeBase 3). An earlier day's list is asked with a
-// dated query (recording-history.mjs).
+// dated query, paged by record id (recording-history.mjs).
 //
 //   GET /recordings/<sn>          today's recordings for a camera, newest first, as JSON
 //   GET /recordings/<sn>?day=YYYY-MM-DD   that day's, the same way (a HomeBase 3 only for an earlier day)
@@ -117,6 +117,7 @@ export function createRecordings(ctx) {
   const history = createHistory({
     recordingOf,
     log,
+    debug: (...a) => ctx.dbg?.(...a),
     sleep: ctx.historySleep,
     now: ctx.historyNow,
     read: (stationSn, innerCmd, query) => {
@@ -135,10 +136,6 @@ export function createRecordings(ctx) {
       };
       return ctx.withDbLock ? ctx.withDbLock(read) : read();
     },
-    cameras: async (stationSn) =>
-      (await eufy.getDevices())
-        .filter((d) => (d.stationSn ?? d.raw?.station_sn) === stationSn && (d.sn ?? d.serialNumber) !== stationSn)
-        .map((d) => d.sn ?? d.serialNumber),
   });
 
   /** The station holds no recording at the path asked for: it answered so, the path was sent and refused. */
@@ -330,7 +327,7 @@ export function createRecordings(ctx) {
         return { status: 501, error: "an earlier day is listed on a HomeBase 3 only" };
       const out = await history.historyDay(stationSn, ymd);
       if (!out.byCamera) return out;
-      return { recordings: (out.byCamera.get(sn) ?? []).map(listed) };
+      return { recordings: (out.byCamera.get(sn) ?? []).map(listed), complete: out.complete };
     }
     try {
       let list = (await stationRecordings(stationSn)).get(sn) ?? [];

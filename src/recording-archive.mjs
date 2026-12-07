@@ -39,7 +39,9 @@ const offsetOf = (rec) => {
 const stored = ({ start, end, ...rest }) => ({ ...rest, start: start.toISOString(), end: end?.toISOString() });
 const restored = ({ start, end, storagePath, ...rest }) => {
   const rec = { ...rest, start: new Date(start), end: end ? new Date(end) : undefined };
-  if (onDrive(storagePath)) rec.storagePath = storagePath; // a queue file names no other path
+  // A queue file names no other path than a drive's, and only the recording's own.
+  if (onDrive(storagePath) && storagePath.endsWith(`/${rec.name?.slice(0, 6)}/${rec.name}/${rec.name}.zxvideo`))
+    rec.storagePath = storagePath;
   const valid =
     typeof rec.deviceSn === "string" &&
     /^[\w-]+$/.test(rec.deviceSn) &&

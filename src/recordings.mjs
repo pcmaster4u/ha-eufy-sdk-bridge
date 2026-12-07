@@ -149,10 +149,13 @@ export function createRecordings(ctx) {
     const paths = new Map();
     const dirs = new Map(snapshots.get(stationSn)?.dirs);
     const newest = new Map();
+    let onAnyDrive = false;
     for (const row of rows) {
       const rec = recordingOf(row);
       if (!rec) continue;
-      paths.set(`${rec.deviceSn}/${rec.name}`, rec.storagePath ?? null);
+      const key = `${rec.deviceSn}/${rec.name}`;
+      if (!paths.has(key)) paths.set(key, rec.storagePath ?? null); // the row the list keeps, as below
+      if (rec.storagePath) onAnyDrive = true;
       if (!(newest.get(rec.deviceSn) >= rec.name)) {
         newest.set(rec.deviceSn, rec.name);
         dirs.set(rec.deviceSn, rec.storagePath ? cameraDirOf(rec.storagePath) : null);
@@ -162,31 +165,33 @@ export function createRecordings(ctx) {
       byCamera.set(rec.deviceSn, list);
     }
     for (const list of byCamera.values()) list.sort((a, b) => b.name.localeCompare(a.name));
+    // A list with recordings and none on a drive: the station has no drive now, for any of its cameras.
+    if (newest.size && !onAnyDrive) for (const sn of dirs.keys()) dirs.set(sn, null);
     snapshots.set(stationSn, { paths, dirs, at: Date.now() });
     return byCamera;
   }
 
   /**
-   * The snapshot a download on a HomeBase 3 goes by: the station's list is read again when the snapshot is
-   * older than SNAPSHOT_MS, so a drive put in or taken out and a camera moved to another channel are
-   * followed. After a read a download started, failed or not, none is started again within SNAPSHOT_MS.
-   * Another station is never read for a download, as before drives were known here.
+   * The snapshot a download on a HomeBase 3 goes by. Once it is SNAPSHOT_MS old, the station's list is read
+   * again in the background and the old snapshot serves meanwhile, so a download does not wait on the
+   * station's database lock; a drive put in or taken out and a camera moved are followed from the next
+   * download on. Only a download with no snapshot yet waits for the read. After a read a download started,
+   * failed or not, none is started again within SNAPSHOT_MS. Another station has no snapshot for a download
+   * and is never read for one, as before drives were known here.
    */
   async function snapshotFor(stationSn) {
+    if (!String(stationSn).startsWith("T8030")) return undefined;
     const snap = snapshots.get(stationSn);
-    if (!String(stationSn).startsWith("T8030")) return snap;
     const now = Date.now();
-    if (reads.has(stationSn)) {
-      await reads.get(stationSn).catch(() => {});
-      return snapshots.get(stationSn);
+    const last = Math.max(snap?.at ?? -Infinity, lookups.get(stationSn) ?? -Infinity);
+    if (last <= now - SNAPSHOT_MS && !reads.has(stationSn)) {
+      lookups.set(stationSn, now);
+      stationRecordings(stationSn).catch((e) =>
+        log(`reading ${stationSn}'s list for a download failed: ${e?.message ?? e}`),
+      );
     }
-    if (Math.max(snap?.at ?? -Infinity, lookups.get(stationSn) ?? -Infinity) > now - SNAPSHOT_MS) return snap;
-    lookups.set(stationSn, now);
-    try {
-      await stationRecordings(stationSn);
-    } catch (e) {
-      log(`reading ${stationSn}'s list for a download failed: ${e?.message ?? e}`);
-    }
+    if (snap) return snap;
+    await reads.get(stationSn)?.catch(() => {});
     return snapshots.get(stationSn);
   }
 
@@ -220,7 +225,14 @@ export function createRecordings(ctx) {
       } catch (e) {
         if (!heldNothing(e)) throw e;
         log(`/recording ${sn} ${name}: nothing on internal storage, asking ${storagePath}`);
-        return atDrive();
+        try {
+          return await atDrive();
+        } catch (refused) {
+          if (refused?.reason !== "invalid-recording") throw refused;
+          snap.dirs.delete(sn);
+          log(`/recording ${sn} ${name}: ${refused.message}; its drive folder is dropped until the next list`);
+          throw e;
+        }
       }
     }
     try {

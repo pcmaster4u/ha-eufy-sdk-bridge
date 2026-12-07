@@ -43,7 +43,7 @@ const HB3 = "T8030HB3TEST0001";
 const noData = () => Object.assign(new Error("the station holds no recording"), { reason: "no-data" });
 
 test("/recording: asks the SDK for a listed recording at the drive path its row names", async () => {
-  const { handler, calls } = setup({ rows: [driveRow("CAM1", "20260101120000")] });
+  const { handler, calls } = setup({ stationSn: HB3, rows: [driveRow("CAM1", "20260101120000")] });
   await get(handler, "/recordings/CAM1");
   const out = await get(handler, "/recording/CAM1/20260101120000.mp4");
   assert.equal(out.code, 200);
@@ -204,6 +204,7 @@ test("archive: saves a recording its row names on internal storage with no path,
 
 // ── The snapshot a download goes by: its lifetime, its station, and shared reads ──────────────────────
 const MIN = 60_000;
+const settle = () => new Promise((r) => setImmediate(r));
 const invalid = (m) => Object.assign(new Error(m), { reason: "invalid-recording" });
 const timedOut = () => Object.assign(new Error("the station sent nothing within 20000 ms"), { reason: "no-data" });
 const camRow = (sn, stamp, volume, camera) => row(sn, stamp, { storage_path: onVolume(volume, stamp, camera) });
@@ -215,13 +216,16 @@ test("snapshot: a drive put in later is followed once the snapshot is 5 minutes 
   await get(handler, "/recording/CAM1/20260101120000.mp4");
   rows = [row("CAM1", "20260102080000"), driveRow("CAM1", "20260102115000", "hdd_data0")];
   t.mock.timers.tick(4 * MIN + 59_000);
-  await get(handler, "/recording/CAM1/20260101120000.mp4"); // inside the 5 minutes: the old snapshot
+  await get(handler, "/recording/CAM1/20260101120000.mp4"); // inside the 5 minutes: the old snapshot, no read
+  assert.equal(calls.table, 1);
   t.mock.timers.tick(2_000);
+  await get(handler, "/recording/CAM1/20260101120000.mp4"); // the old snapshot serves while the list is read
+  await settle();
   await get(handler, "/recording/CAM1/20260101120000.mp4");
   assert.equal(calls.table, 2);
   assert.deepEqual(
     calls.download.map((c) => c.storagePath),
-    [undefined, undefined, onVolume("hdd_data0", "20260101120000")],
+    [undefined, undefined, undefined, onVolume("hdd_data0", "20260101120000")],
   );
 });
 
@@ -233,9 +237,11 @@ test("snapshot: a drive taken out is followed once the snapshot is 5 minutes old
   rows = [driveRow("CAM1", "20260102080000"), row("CAM1", "20260102115000")];
   t.mock.timers.tick(5 * MIN + 1);
   await get(handler, "/recording/CAM1/20260101120000.mp4");
+  await settle();
+  await get(handler, "/recording/CAM1/20260101120000.mp4");
   assert.deepEqual(
     calls.download.map((c) => c.storagePath),
-    [onVolume("hdd_data1", "20260101120000"), undefined],
+    [onVolume("hdd_data1", "20260101120000"), onVolume("hdd_data1", "20260101120000"), undefined],
   );
 });
 
@@ -247,10 +253,12 @@ test("snapshot: a camera moved to another channel is guessed in its new folder a
   rows = [camRow("CAM1", "20260102115000", "hdd_data0", "Camera05")];
   t.mock.timers.tick(5 * MIN + 1);
   await get(handler, "/recording/CAM1/20260101120000.mp4");
-  assert.deepEqual(
-    calls.download.map((c) => c.storagePath),
-    [onVolume("hdd_data0", "20260101120000", "Camera02"), onVolume("hdd_data0", "20260101120000", "Camera05")],
-  );
+  await settle();
+  await get(handler, "/recording/CAM1/20260101120000.mp4");
+  assert.deepEqual(calls.download.map((c) => c.storagePath).slice(1), [
+    onVolume("hdd_data0", "20260101120000", "Camera02"),
+    onVolume("hdd_data0", "20260101120000", "Camera05"),
+  ]);
 });
 
 test("snapshot: a guess the SDK refuses for the camera's channel drops the folder and asks internal storage", async () => {
@@ -385,6 +393,87 @@ test("archive: a queue file's path that is not a drive recording path is dropped
     start: "2026-01-01T18:00:00.000Z",
     end: "2026-01-01T18:00:59.000Z",
     storagePath: "/zx/hdd_data0/Camera02/202601/../../etc/20260101120000.zxvideo",
+  };
+  fs.writeFileSync(path.join(dir, ".queue.json"), JSON.stringify([{ rec, attempts: 0 }]));
+  const { ctx, calls } = setup({ rows: [], env: { RECORDINGS_DIR: dir }, modules: [createRecordingArchive] });
+  ctx.startRecordingArchive();
+  await ctx.recordingArchiveSweep();
+  clearInterval(ctx.state.timers.recordings);
+  assert.deepEqual(Object.keys(calls.download[0]).sort(), ["cipherId", "recording", "sn"]);
+});
+
+test("snapshot: a list with recordings and none on a drive drops every camera's drive folder", async () => {
+  let rows = [driveRow("CAM1", "20260102080000"), driveRow("CAM2", "20260102081000")];
+  const { handler, calls, ctx } = setup({ stationSn: HB3, rows: () => rows });
+  await get(handler, "/recordings/CAM1");
+  rows = [row("CAM1", "20260102120000")]; // the drive is out; CAM2 has recorded nothing since
+  await ctx.stationRecordings(HB3);
+  await get(handler, "/recording/CAM2/20260101120000.mp4");
+  assert.deepEqual(Object.keys(calls.download[0]).sort(), ["cipherId", "recording", "sn"]);
+});
+
+test("snapshot: an empty list keeps the drive folders it had", async () => {
+  let rows = [driveRow("CAM1", "20260102080000")];
+  const { handler, calls, ctx } = setup({ stationSn: HB3, rows: () => rows });
+  await get(handler, "/recordings/CAM1");
+  rows = [];
+  await ctx.stationRecordings(HB3);
+  await get(handler, "/recording/CAM1/20260101120000.mp4");
+  assert.equal(calls.download[0].storagePath, onVolume("hdd_data1", "20260101120000"));
+});
+
+test("fallback: asked internal first, a drive guess refused for the channel drops the folder and answers 404", async () => {
+  const { handler, calls } = setup({
+    stationSn: HB3,
+    rows: [camRow("CAM1", "20260102080000", "hdd_data0", "Camera02")],
+    download: (sn, opts) => {
+      if (opts.storagePath && opts.recording === "20251231120000") throw noData();
+      if (opts.storagePath) throw invalid(`no recording named ${opts.recording} at ${opts.storagePath}`);
+      if (opts.recording === "20251231120000") return { video: Buffer.from("x"), frames: 300 };
+      throw noData();
+    },
+  });
+  await get(handler, "/recording/CAM1/20251231120000.mp4"); // drive held nothing, internal did
+  assert.equal((await get(handler, "/recording/CAM1/20251230120000.mp4")).code, 404); // internal, then refused
+  await get(handler, "/recording/CAM1/20251229120000.mp4"); // folder dropped: internal only
+  assert.deepEqual(
+    calls.download.slice(2).map((c) => [c.recording, c.storagePath]),
+    [
+      ["20251230120000", undefined],
+      ["20251230120000", onVolume("hdd_data0", "20251230120000", "Camera02")],
+      ["20251229120000", undefined],
+    ],
+  );
+});
+
+test("snapshot: two rows naming one recording on different volumes: the list and the download agree", async () => {
+  const first = onVolume("hdd_data0", "20260102080000");
+  const { handler, calls } = setup({
+    stationSn: HB3,
+    rows: [driveRow("CAM1", "20260102080000", "hdd_data0"), driveRow("CAM1", "20260102080000", "hdd_data1")],
+  });
+  await get(handler, "/recording/CAM1/20260102080000.mp4");
+  assert.equal(calls.download[0].storagePath, first);
+});
+
+test("snapshot: a station other than a HomeBase 3 gets no path even after its list was read", async () => {
+  const { handler, calls } = setup({ rows: [driveRow("CAM1", "20260101120000")] });
+  await get(handler, "/recordings/CAM1");
+  await get(handler, "/recording/CAM1/20260101120000.mp4");
+  assert.deepEqual(Object.keys(calls.download[0]).sort(), ["cipherId", "recording", "sn"]);
+  assert.equal(calls.table, 1);
+});
+
+test("archive: a queue file's drive path for another recording is dropped", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: new Date("2026-01-02T07:00:00Z") });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rec-"));
+  const rec = {
+    deviceSn: "CAM1",
+    name: "20260101120000",
+    cipherId: 0,
+    start: "2026-01-01T18:00:00.000Z",
+    end: "2026-01-01T18:00:59.000Z",
+    storagePath: onVolume("hdd_data0", "20260101110000"),
   };
   fs.writeFileSync(path.join(dir, ".queue.json"), JSON.stringify([{ rec, attempts: 0 }]));
   const { ctx, calls } = setup({ rows: [], env: { RECORDINGS_DIR: dir }, modules: [createRecordingArchive] });

@@ -16,7 +16,7 @@ HTTP  :3000/stream/<sn>            live video (Annex-B)       ← go2rtc pulls t
 HTTP  :3000/audio/<sn>             live audio (ADTS AAC)      ← and this, next to the video
 HTTP  :3000/snapshot/<sn>          a JPEG still
 HTTP  :3000/clip/<sn>              the latest detection's recording, as an mp4 (HomeBase 2)
-HTTP  :3000/recordings/<sn>        a camera's recordings today (HomeBase 3)
+HTTP  :3000/recordings/<sn>        a camera's recordings today, or ?day=YYYY-MM-DD (HomeBase 3)
 HTTP  :3000/recording/<sn>/<name>  one stored recording, as an mp4
 HTTP  :3000/healthz                which cameras are streaming
 ```

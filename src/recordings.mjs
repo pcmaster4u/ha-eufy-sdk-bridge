@@ -2,16 +2,26 @@
 // `history_record_info` table, which its direct read answers with the current day's rows only;
 // `downloadRecording` fetches one by name over the station's P2P session without waking the camera, and
 // the bundled ffmpeg muxes it into an mp4 (see clip.mjs). Older recordings stay downloadable by name until
-// the station's storage rolls over (about two weeks on a HomeBase 3).
+// the station's storage rolls over (about two weeks on a HomeBase 3). An earlier day's list is asked with a
+// dated query (recording-history.mjs).
 //
 //   GET /recordings/<sn>          today's recordings for a camera, newest first, as JSON
+//   GET /recordings/<sn>?day=YYYY-MM-DD   that day's, the same way (a HomeBase 3 only for an earlier day)
 //   GET /recording/<sn>/<name>    one recording, as an mp4
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { muxMp4 } from "./clip.mjs";
+import { MAX_DAYS_BACK, addDays, createHistory, parseDay, refusalOf, today } from "./recording-history.mjs";
 
 const STAMP = /^\d{14}$/;
+/** A dated read's bound, the station's connect included (the SDK's own reply timeout is 15 s). */
+const HISTORY_READ_MS = 60_000;
+/**
+ * After a dated read went unanswered, the bridge's DB lock is held this much longer: the SDK does not match
+ * a reply to its request, so a late one must not land in the next read of the station.
+ */
+export const LATE_REPLY_MS = 10_000;
 
 /**
  * A HomeBase 3 `storage_path`: `/zx/<volume>/CameraNN/<yyyyMM>/<name>/<name>.zxvideo`. The volume is
@@ -104,6 +114,33 @@ export function createRecordings(ctx) {
    */
   const internalUpTo = new Map();
 
+  const history = createHistory({
+    recordingOf,
+    log,
+    sleep: ctx.historySleep,
+    now: ctx.historyNow,
+    read: (stationSn, innerCmd, query) => {
+      const read = async () => {
+        try {
+          return await eufy.readStationTable(stationSn, "history_record_info", {
+            innerCmd,
+            query,
+            signal: AbortSignal.timeout(HISTORY_READ_MS),
+          });
+        } catch (e) {
+          if (refusalOf(e) === undefined)
+            await (ctx.historySleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))))(LATE_REPLY_MS);
+          throw e;
+        }
+      };
+      return ctx.withDbLock ? ctx.withDbLock(read) : read();
+    },
+    cameras: async (stationSn) =>
+      (await eufy.getDevices())
+        .filter((d) => (d.stationSn ?? d.raw?.station_sn) === stationSn && (d.sn ?? d.serialNumber) !== stationSn)
+        .map((d) => d.sn ?? d.serialNumber),
+  });
+
   /** The station holds no recording at the path asked for: it answered so, the path was sent and refused. */
   const heldNothing = (e) => e?.reason === "no-data" && /holds no recording/.test(e?.message ?? "");
 
@@ -150,7 +187,10 @@ export function createRecordings(ctx) {
     const dirs = new Map(snapshots.get(stationSn)?.dirs);
     const newest = new Map();
     let onAnyDrive = false;
+    let zone = snapshots.get(stationSn)?.zone;
     for (const row of rows) {
+      const z = (row?.payload ?? row)?.time_zone;
+      if (/^[+-]\d{4}$/.test(z ?? "")) zone = z;
       const rec = recordingOf(row);
       if (!rec) continue;
       const key = `${rec.deviceSn}/${rec.name}`;
@@ -167,7 +207,7 @@ export function createRecordings(ctx) {
     for (const list of byCamera.values()) list.sort((a, b) => b.name.localeCompare(a.name));
     // A list with recordings and none on a drive: the station has no drive now, for any of its cameras.
     if (newest.size && !onAnyDrive) for (const sn of dirs.keys()) dirs.set(sn, null);
-    snapshots.set(stationSn, { paths, dirs, at: Date.now() });
+    snapshots.set(stationSn, { paths, dirs, zone, at: Date.now() });
     return byCamera;
   }
 
@@ -197,12 +237,14 @@ export function createRecordings(ctx) {
 
   /**
    * Where `snap` places recording `name` of camera `sn`, as `{ storagePath, guessed }`. A listed recording
-   * takes the path its row named (none on internal storage); one no row in the list named (an older day) is
-   * guessed in the camera's drive folder. Neither: `{}`.
+   * takes the path its row named (none on internal storage), today's list first, then an earlier day's list
+   * read in the last HISTORY_MS; one no row named is guessed in the camera's drive folder. Neither: `{}`.
    */
-  function placeIn(snap, sn, name) {
+  function placeIn(snap, sn, name, stationSn) {
     const key = `${sn}/${name}`;
     if (snap?.paths.has(key)) return { storagePath: snap.paths.get(key) ?? undefined, guessed: false };
+    const named = stationSn ? history.placeOf(stationSn, sn, name) : undefined;
+    if (named !== undefined) return { storagePath: named ?? undefined, guessed: false };
     const dir = snap?.dirs.get(sn);
     return dir ? { storagePath: `${dir}/${name.slice(0, 6)}/${name}/${name}.zxvideo`, guessed: true } : {};
   }
@@ -213,8 +255,8 @@ export function createRecordings(ctx) {
    * that it holds nothing at the first, so no frame of an unanswered transfer can reach the second. A guess
    * the SDK refuses for the camera's channel (the camera moved) drops the camera's folder.
    */
-  async function downloadAt(cam, snap, sn, name, cipherId) {
-    const { storagePath, guessed } = placeIn(snap, sn, name);
+  async function downloadAt(cam, snap, sn, name, cipherId, stationSn) {
+    const { storagePath, guessed } = placeIn(snap, sn, name, stationSn);
     const internal = () => cam.downloadRecording({ recording: name, cipherId });
     const atDrive = () => cam.downloadRecording({ recording: name, cipherId, storagePath });
     if (!storagePath) return internal();
@@ -251,14 +293,48 @@ export function createRecordings(ctx) {
     }
   }
 
-  /** `{ recordings }` for `sn`, or `{ status, error }`. */
-  async function listRecordings(sn) {
+  /**
+   * The station's own date now (`yyyyMMdd`), in the zone its rows name; its list is read for that once if no
+   * read has named it yet. The bridge host's date when none can be had.
+   */
+  async function stationToday(stationSn) {
+    if (!String(stationSn).startsWith("T8030")) return today(); // another station's table is not read for this
+    if (!snapshots.get(stationSn)?.zone) await stationRecordings(stationSn).catch(() => {});
+    return today(snapshots.get(stationSn)?.zone);
+  }
+
+  /**
+   * `{ recordings }` for `sn`, or `{ status, error }`: today's, or with `day` (`YYYY-MM-DD`) that day's. Today
+   * (the station's date) is its whole-table read; an earlier day, up to MAX_DAYS_BACK, a dated query of a
+   * HomeBase 3.
+   */
+  async function listRecordings(sn, { day } = {}) {
+    let ymd;
+    if (day !== undefined && day !== null) {
+      ymd = parseDay(day);
+      if (!ymd) return { status: 400, error: "day is a calendar date, YYYY-MM-DD" };
+    }
     const found = await cameraOf(sn);
     if (!found.cam) return found;
     const stationSn = await stationOf(sn, found.device);
     if (!stationSn) return { status: 404, error: "no station for this device" };
+    let now;
+    if (ymd) {
+      now = await stationToday(stationSn);
+      if (ymd > now) return { status: 400, error: "day is in the future" };
+      if (ymd < addDays(now, -MAX_DAYS_BACK))
+        return { status: 400, error: `day is more than ${MAX_DAYS_BACK} days back` };
+    }
+    if (ymd && ymd < now) {
+      if (!String(stationSn).startsWith("T8030"))
+        return { status: 501, error: "an earlier day is listed on a HomeBase 3 only" };
+      const out = await history.historyDay(stationSn, ymd);
+      if (!out.byCamera) return out;
+      return { recordings: (out.byCamera.get(sn) ?? []).map(listed) };
+    }
     try {
-      const list = (await stationRecordings(stationSn)).get(sn) ?? [];
+      let list = (await stationRecordings(stationSn)).get(sn) ?? [];
+      if (ymd) list = list.filter((rec) => rec.name.startsWith(ymd));
       return { recordings: list.map(listed) };
     } catch (e) {
       log(`/recordings ${sn} failed: ${e?.message ?? e}`);
@@ -272,14 +348,15 @@ export function createRecordings(ctx) {
     const found = await cameraOf(sn);
     if (!found.cam) return found;
     let snap;
+    let stationSn;
     try {
-      const stationSn = await stationOf(sn, found.device);
+      stationSn = await stationOf(sn, found.device);
       if (stationSn) snap = await snapshotFor(stationSn);
     } catch (e) {
       log(`/recording ${sn} ${name}: finding its station failed: ${e?.message ?? e}`);
     }
     try {
-      const clip = await downloadAt(found.cam, snap, sn, name, cipherId);
+      const clip = await downloadAt(found.cam, snap, sn, name, cipherId, stationSn);
       const file = path.join(ctx.eventImageDir, `recording-${sn}-${name}-${randomUUID()}.mp4`); // one per request
       const mp4 = await muxToBuffer(clip, file);
       log(

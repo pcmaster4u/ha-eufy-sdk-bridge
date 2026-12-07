@@ -593,6 +593,21 @@ for a name that is not a stamp, 404 for one the station no longer holds (`reason
 the SDK's `reason` when the download fails. `?cipher=<id>` passes the `cipherId` the list gives, which a
 HomeBase 2 needs and a HomeBase 3 ignores.
 
+`GET /recordings/<sn>?day=YYYY-MM-DD` lists that day's recordings in the same shape, plus `"day"` naming the
+day asked (a bridge without this parameter answers today's list without it). Days are the station's own, in
+the zone its rows name. Today is the table read above, filtered to the day. An earlier day, up to 31 days
+back, is asked of a HomeBase 3 only (501 otherwise) with a dated query of the same table. Which dated query a
+HomeBase 3 answers is not settled: the SDK's `queryRecordPage` form is refused with -6006 by stations with a
+drive (mega-yfue/eufy-sdk#710). The bridge tries the forms the vendor app's requests are known by, one
+request at a time with a pause between, and keeps for the station the first that answers recordings of the
+day asked. When every form is refused it answers 502 with the station's codes and sends that station no
+dated query for an hour; after a query goes unanswered, for 5 minutes, and the bridge's database lock is
+held 10 s longer so a late reply cannot land in the next read. A day is read page by page (50 rows a page,
+at most 40 pages), one day at a time per station, under the same lock as every other station table read; at
+most 4 days of a station wait, more are answered 503. A read day is kept 30 minutes, a failed one 5. A
+recording listed this way is downloaded from the path its row names, for 24 hours after the listing. 400 for
+a day that is not a date, is in the future or is too far back.
+
 With `RECORDINGS_DIR` set, the bridge saves every recording a HomeBase 3 lists to that folder as
 `<camera serial>/<YYYYMMDDTHHMMSSZ>.mp4`, named for its UTC start. It reads each station's list every
 `RECORDINGS_POLL_MS` and once more just before the station's midnight, downloads each recording

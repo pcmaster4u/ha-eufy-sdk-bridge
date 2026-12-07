@@ -467,13 +467,15 @@ export function createHttpHandler(ctx) {
       return res.end(clip.mp4);
     }
 
-    // A HomeBase 3 camera's stored recordings: today's list, and any one by name as an mp4 (recordings.mjs).
+    // A HomeBase 3 camera's stored recordings: today's or one day's list, and any one by name as an mp4 (recordings.mjs).
     if (kind === "recordings" && sn) {
-      const out = (await ctx.listRecordings?.(sn)) ?? { status: 404, error: "recordings unavailable" };
+      const day = url.searchParams.get("day") ?? undefined;
+      const out = (await ctx.listRecordings?.(sn, { day })) ?? { status: 404, error: "recordings unavailable" };
       return json(
         res,
         out.recordings ? 200 : out.status,
-        out.recordings ? { recordings: out.recordings } : { error: out.error },
+        // with ?day= the answer names the day, so a caller can tell it from a bridge that ignores the parameter
+        out.recordings ? { recordings: out.recordings, ...(day !== undefined && { day }) } : { error: out.error },
       );
     }
     if (kind === "recording" && sn) {

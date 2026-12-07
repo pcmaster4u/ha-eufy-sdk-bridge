@@ -27,6 +27,8 @@ export const row = (sn, stamp, extra = {}) => ({
 /**
  * `modules` are further factories merged into ctx, as server.mjs does. `rows` is the station's rows, or a
  * function of the station serial answering them; `devices` is returned so a test can move a camera.
+ * `history(station, { innerCmd, query })` answers a dated query (or throws as the SDK does); each one is
+ * recorded in `calls.history`; `now()` is the clock the history module reads. The pauses between dated queries are recorded in `calls.slept`, not waited.
  */
 export function setup({
   rows = [],
@@ -36,9 +38,11 @@ export function setup({
   modules = [],
   muxClip,
   stationSn = "STATION1",
+  history,
+  now,
 } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "recordings-"));
-  const calls = { download: [], table: 0, tableOf: [], locked: 0 };
+  const calls = { download: [], table: 0, tableOf: [], locked: 0, history: [], slept: [] };
   const cams = new Map(
     ["CAM1", "CAM2"].map((sn) => [
       sn,
@@ -62,11 +66,18 @@ export function setup({
     eventLog: () => {},
     authStatus: () => ({ status: "ok" }),
     withDbLock: (fn) => (calls.locked++, fn()),
+    historySleep: async (ms) => void calls.slept.push(ms),
+    historyNow: now,
     eufy: {
       getDevices: async () => devices,
       getDevice: async (sn) => ({ ...devices.find((d) => d.sn === sn), camera: () => cams.get(sn) }),
-      readStationTable: async (station, table) => {
+      readStationTable: async (station, table, opts) => {
         assert.equal(table, "history_record_info");
+        if (opts?.innerCmd) {
+          calls.history.push({ station, ...opts });
+          if (!history) throw new Error(`readDatabase: ${station} sent no complete ${table}`);
+          return history(station, opts);
+        }
         if (typeof rows !== "function") assert.equal(station, stationSn);
         calls.table++;
         calls.tableOf.push(station);
